@@ -581,8 +581,11 @@ class TunnelGame {
     this.nameAllFound = new Set();
     this.nameAllIsActive = false;
     this.nameAllActiveLines = [];
-    
-    this.loadState();
+
+    this.playerId = null;
+    this.sessionId = null;
+    this._sessionReady = Promise.resolve();
+    this._saveTimer = null;
   }
 
   getLineById(lineId) {
@@ -655,6 +658,7 @@ class TunnelGame {
     this.setupMobileMapHint();
     this.initMapPaths();
     this.renderStats();
+    window.addEventListener('beforeunload', () => this.flushState());
     
     // Segment selectors binding
     this.setupSegmentSelectors();
@@ -799,78 +803,106 @@ class TunnelGame {
     }
   }
 
-  // Load state from local storage
-  loadState() {
-    this.xp = parseInt(localStorage.getItem('tq_xp')) || 0;
-    this.streak = parseInt(localStorage.getItem('tq_streak')) || 0;
-    this.bestStreak = parseInt(localStorage.getItem('tq_best_streak')) || 0;
-    this.highScore = parseInt(localStorage.getItem('tq_highscore')) || 0;
+  applyPlayerPayload(player) {
+    this.playerId = player.id;
+    this.xp = player.xp || 0;
+    this.streak = player.streak || 0;
+    this.bestStreak = player.bestStreak || 0;
+    this.highScore = player.highScore || 0;
     this.level = this.calculateLevel(this.xp);
-    this.progressionMode = localStorage.getItem('tq_progression') !== 'false';
-    const savedUnlockIdx = localStorage.getItem('tq_unlocked_bz_idx');
-    if (savedUnlockIdx !== null) {
-      this.unlockedLineIndex = Math.min(
-        parseInt(savedUnlockIdx, 10) || 0,
-        LINE_PROGRESSION.length - 1
-      );
-    } else {
-      this.unlockedLineIndex = 0;
-      for (let i = LINE_PROGRESSION.length - 1; i >= 0; i--) {
-        if (this.xp >= LINE_PROGRESSION[i].xpNeeded) {
-          this.unlockedLineIndex = i;
-          break;
-        }
-      }
-    }
-    const savedMode = localStorage.getItem('tq_mode') || 'EXPLORER';
+    this.progressionMode = player.progressionMode !== false;
+    this.unlockedLineIndex = Math.min(
+      player.unlockedLineIndex || 0,
+      Math.max(0, LINE_PROGRESSION.length - 1)
+    );
+    const savedMode = player.currentMode || 'EXPLORER';
     this.currentMode = savedMode === 'BEZIRK_MATCH' ? 'EXPLORER' : savedMode;
-    this.activeSegment = localStorage.getItem('tq_segment') || 'STATIONS';
-    
-    // Trophies (Pokale) — migrate legacy achievement IDs
-    const savedTrophies = localStorage.getItem('tq_trophies');
-    const legacyAchs = localStorage.getItem('tq_achievements');
-    const trophyIds = savedTrophies || legacyAchs;
-    if (trophyIds) {
-      try {
-        JSON.parse(trophyIds).forEach(id => {
-          this.trophies.add(id);
-          this.achievements.add(id);
-        });
-      } catch (e) {}
-    }
-    // Legacy island_finder → neuwerk_island
-    if (this.trophies.has('island_finder')) {
-      this.trophies.add('neuwerk_island');
-    }
-
-    // Load detailed Bezirk achievements
+    this.activeSegment = player.activeSegment || 'STATIONS';
+    this.trophies = new Set(player.trophies || []);
+    this.achievements = new Set(this.trophies);
     LINE_PROGRESSION.forEach(line => {
       this.lineProgress[line.id] = { solved: new Set() };
-      const saved = localStorage.getItem(`tq_progress_${line.id}`);
-      if (saved) {
-        try {
-          JSON.parse(saved).forEach(st => this.lineProgress[line.id].solved.add(st));
-        } catch(e) {}
-      }
+      const saved = (player.lineProgress || {})[line.id] || [];
+      saved.forEach(st => this.lineProgress[line.id].solved.add(st));
     });
   }
 
-  // Save current game state
-  saveState() {
-    localStorage.setItem('tq_xp', this.xp);
-    localStorage.setItem('tq_streak', this.streak);
-    localStorage.setItem('tq_best_streak', this.bestStreak);
-    localStorage.setItem('tq_highscore', this.highScore);
-    localStorage.setItem('tq_unlocked_bz_idx', this.unlockedLineIndex);
-    localStorage.setItem('tq_progression', this.progressionMode);
-    localStorage.setItem('tq_mode', this.currentMode);
-    localStorage.setItem('tq_segment', this.activeSegment);
-    localStorage.setItem('tq_trophies', JSON.stringify([...this.trophies]));
-    localStorage.setItem('tq_achievements', JSON.stringify([...this.trophies]));
-    
+  playerSnapshot() {
+    const lineProgress = {};
     LINE_PROGRESSION.forEach(line => {
-      localStorage.setItem(`tq_progress_${line.id}`, JSON.stringify([...this.lineProgress[line.id].solved]));
+      lineProgress[line.id] = [...(this.lineProgress[line.id]?.solved || [])];
     });
+    return {
+      xp: this.xp,
+      streak: this.streak,
+      bestStreak: this.bestStreak,
+      highScore: this.highScore,
+      unlockedLineIndex: this.unlockedLineIndex,
+      progressionMode: this.progressionMode,
+      currentMode: this.currentMode,
+      activeSegment: this.activeSegment,
+      trophies: [...this.trophies],
+      lineProgress,
+    };
+  }
+
+  async loadState() {
+    const player = await TunnelQuizApi.ensurePlayer();
+    this.applyPlayerPayload(player);
+  }
+
+  saveState() {
+    if (this._saveTimer) clearTimeout(this._saveTimer);
+    this._saveTimer = setTimeout(() => this.flushState(), 400);
+  }
+
+  flushState() {
+    if (!this.playerId) return Promise.resolve();
+    return TunnelQuizApi.savePlayer(this.playerId, this.playerSnapshot()).catch((error) => {
+      console.warn('Spielstand konnte nicht gespeichert werden', error);
+    });
+  }
+
+  persistAnswer(target, givenAnswer) {
+    this._sessionReady = this._sessionReady.then(async () => {
+      if (!this.sessionId) return;
+      await TunnelQuizApi.submitAnswer(this.sessionId, {
+        targetId: target?.id || target?.name || '',
+        targetName: target?.name || '',
+        givenAnswer: givenAnswer || '',
+      });
+    }).catch((error) => {
+      console.warn('Antwort konnte nicht gespeichert werden', error);
+    });
+    return this._sessionReady;
+  }
+
+  startPersistedSession(lineFilter, total) {
+    this.sessionId = null;
+    this._sessionReady = TunnelQuizApi.createSession({
+      playerId: this.playerId,
+      mode: this.currentMode,
+      segment: this.activeSegment,
+      lineFilter: Array.isArray(lineFilter) ? lineFilter : (lineFilter ? [lineFilter] : []),
+      total,
+    }).then((session) => {
+      this.sessionId = session.id;
+      return session;
+    }).catch((error) => {
+      console.warn('Spielrunde konnte nicht angelegt werden', error);
+    });
+    return this._sessionReady;
+  }
+
+  finishPersistedSession(durationSec, status = 'finished') {
+    this._sessionReady = this._sessionReady.then(async () => {
+      if (!this.sessionId) return;
+      await TunnelQuizApi.finishSession(this.sessionId, { durationSec, status });
+      this.sessionId = null;
+    }).catch((error) => {
+      console.warn('Spielrunde konnte nicht abgeschlossen werden', error);
+    });
+    return this._sessionReady;
   }
 
   calculateLevel(xp) {
@@ -1293,28 +1325,41 @@ class TunnelGame {
     document.getElementById('btn-lvl-dismiss').addEventListener('click', () => closeOverlayModal(modal));
   }
 
-  resetGame() {
+  async resetGame() {
     if (!confirm("Wirklich alles zurücksetzen? XP, Streak, Fortschritt und Achievements werden gelöscht. Das kann nicht rückgängig gemacht werden.")) return;
-    // Remove all tq_ keys and mute setting
-    const keysToRemove = Object.keys(localStorage).filter(k => k.startsWith('tq_') || k === 'tq_muted' || k === 'tq_game_history');
+    try {
+      if (this.playerId) await TunnelQuizApi.deletePlayer(this.playerId);
+    } catch (error) {
+      console.warn('Spieler konnte nicht gelöscht werden', error);
+    }
+    TunnelQuizApi.clearStoredPlayerId();
+    const keysToRemove = Object.keys(localStorage).filter(k => k.startsWith('tq_') && k !== 'tq_muted');
     keysToRemove.forEach(k => localStorage.removeItem(k));
     location.reload();
   }
 
-  loadGameHistory() {
+  async loadGameHistory() {
+    if (!this.playerId) return [];
     try {
-      const raw = localStorage.getItem('tq_game_history');
-      return raw ? JSON.parse(raw) : [];
+      const sessions = await TunnelQuizApi.listSessions(this.playerId);
+      return (sessions || []).map((item) => ({
+        date: item.finishedAt || item.startedAt,
+        mode: item.mode,
+        segment: item.segment,
+        districts: item.lineFilter || [],
+        correct: item.correctCount,
+        total: item.total,
+        percent: item.percent ?? 0,
+        passed: item.passed,
+        durationSec: item.durationSec,
+      }));
     } catch (e) {
       return [];
     }
   }
 
-  recordGameHistory(entry) {
-    const history = this.loadGameHistory();
-    history.unshift({ ...entry, date: new Date().toISOString() });
-    if (history.length > 50) history.length = 50;
-    localStorage.setItem('tq_game_history', JSON.stringify(history));
+  recordGameHistory(_entry) {
+    this.flushState();
   }
 
   getModeDisplayName(mode, segment) {
@@ -1404,8 +1449,8 @@ class TunnelGame {
     `;
   }
 
-  showGameHistory() {
-    const history = this.loadGameHistory();
+  async showGameHistory() {
+    const history = await this.loadGameHistory();
 
     let listHtml;
     if (history.length === 0) {
@@ -1454,7 +1499,7 @@ class TunnelGame {
         <hr style="border-color: rgba(255,255,255,0.1); margin: 1rem 0;">
         <div class="settings-privacy-block" style="margin-bottom: 1.2rem;">
           <strong style="display:block; margin-bottom: 0.4rem;">🔒 Datenschutz</strong>
-          <p style="font-size: 0.85rem; color: var(--text-muted); margin: 0; line-height: 1.5;">Keine Server, keine Accounts. Dein Spielstand wird nur lokal im Browser gespeichert (localStorage) und nicht an Dritte übermittelt. Beim Löschen des Browser-Verlaufs geht der Fortschritt verloren.</p>
+          <p style="font-size: 0.85rem; color: var(--text-muted); margin: 0; line-height: 1.5;">Kein Account nötig. Der Spielstand (XP, Streak, Runden) liegt serverseitig in Postgres; im Browser bleibt nur eine anonyme Spieler-ID. Mute-Einstellung bleibt lokal.</p>
         </div>
         <div style="margin-bottom: 1.2rem;">
           <strong style="display:block; margin-bottom: 0.4rem;">🗑️ Spielstand zurücksetzen</strong>
@@ -1904,6 +1949,8 @@ class TunnelGame {
       return;
     }
 
+    this.startPersistedSession(this.roundLineFilter, this.roundQuestions.length);
+
     if (this.activeSegment === 'STATIONS' && Array.isArray(districtSelection)) {
       this.applyActiveLineFilter(districtSelection);
     }
@@ -2197,6 +2244,7 @@ class TunnelGame {
       document.getElementById('game-prompt-sub').innerHTML =
         `<span style="color: var(--color-incorrect); font-weight:700;">Falsch! Richtig wäre: ${correctAnswer}</span>`;
       this.roundHistory[correctAnswer] = { correct: false };
+      this.persistAnswer(this.currentTarget, typedValue);
       this.roundIndex++;
       setTimeout(() => this.nextRoundQuestion(), 2400);
       return;
@@ -2223,6 +2271,7 @@ class TunnelGame {
     document.getElementById('game-prompt-sub').innerHTML = `<span style="color: var(--color-correct); font-weight:700;">Richtig! +${xp} XP</span>`;
 
     this.roundHistory[correctAnswer] = { correct: true };
+    this.persistAnswer(this.currentTarget, typedValue);
     this.roundIndex++;
     setTimeout(() => this.nextRoundQuestion(), 1200);
   }
@@ -2274,6 +2323,7 @@ class TunnelGame {
       document.getElementById('game-prompt-sub').innerHTML = `<span style="color: var(--color-correct); font-weight:700;">Richtig! +${xp} XP</span>`;
       
       this.roundHistory[correctAnswer] = { correct: true };
+      this.persistAnswer(this.currentTarget, selectedAnswer);
       this.roundIndex++;
       setTimeout(() => this.nextRoundQuestion(), 1200);
     } else {
@@ -2288,6 +2338,7 @@ class TunnelGame {
       document.getElementById('game-prompt-sub').innerHTML = `<span style="color: var(--color-incorrect); font-weight:700;">Falsch! Richtig wäre: ${correctAnswer}</span>`;
       
       this.roundHistory[correctAnswer] = { correct: false };
+      this.persistAnswer(this.currentTarget, selectedAnswer);
       this.roundIndex++;
       setTimeout(() => this.nextRoundQuestion(), 2400);
     }
@@ -2427,6 +2478,7 @@ class TunnelGame {
       passed,
       durationSec
     });
+    this.finishPersistedSession(durationSec, timedOut ? 'abandoned' : 'finished');
 
     document.getElementById('btn-restart-round').onclick = () => {
       this.resetMapClasses();
@@ -2448,6 +2500,7 @@ class TunnelGame {
     this.setInRoundUI(false);
     this.resetMapClasses();
     this.clearMapTextLabels();
+    this.finishPersistedSession(this.getRoundElapsedSeconds?.() || 0, 'abandoned');
     if (showUI) this.setMode(this.currentMode);
   }
 
@@ -2520,9 +2573,9 @@ class TunnelGame {
 
   getNameAllPool(bezirke) {
     if (this.activeSegment === 'LINES') {
-      return bezirke.map(name => ({ name, bezirk: name }));
+      return bezirke.map(name => ({ name, id: name, bezirk: name }));
     }
-    return TRANSIT_STATIONS.filter(d => selectedLines.some(l => (d.lines || []).includes(l)));
+    return TRANSIT_STATIONS.filter(d => bezirke.some(l => (d.lines || []).includes(l)));
   }
 
   startNameAllChallenge(selectedBezirke) {
@@ -2546,6 +2599,7 @@ class TunnelGame {
     this.nameAllFound.clear();
     this.nameAllIsActive = true;
     this.nameAllTimeLeft = ROUND_TIME_LIMIT;
+    this.startPersistedSession(selectedBezirke, this.getNameAllPool(selectedBezirke).length);
 
     document.getElementById('name-all-setup').style.display = 'none';
     document.getElementById('name-all-active').style.display = 'flex';
@@ -2627,24 +2681,31 @@ class TunnelGame {
     const isBz = this.activeSegment === 'LINES';
 
     let matchName = null;
+    let matchTarget = null;
     if (isBz) {
       const bz = LINE_PROGRESSION.find(line =>
-        cleanStr(b.name) === cleanVal && this.nameAllActiveLines.includes(b.name)
+        cleanStr(line.id) === cleanVal && this.nameAllActiveLines.includes(line.id)
       );
-      if (bz) matchName = bz.name;
+      if (bz) {
+        matchName = bz.id;
+        matchTarget = { id: bz.id, name: bz.id };
+      }
     } else {
       const match = TRANSIT_STATIONS.find(d =>
         cleanStr(d.name) === cleanVal &&
-        
-        this.nameAllActiveLines.includes(d.bezirk)
+        this.nameAllActiveLines.some(l => (d.lines || []).includes(l))
       );
-      if (match) matchName = match.name;
+      if (match) {
+        matchName = match.name;
+        matchTarget = match;
+      }
     }
     
     if (matchName && !this.nameAllFound.has(matchName)) {
       this.nameAllFound.add(matchName);
       this.sounds.playCorrect();
       this.incrementStreak();
+      this.persistAnswer(matchTarget, val);
 
       if (isBz) {
         document.querySelectorAll(`.stadtteil-path[data-bezirk="${matchName}"]`).forEach(p => {
@@ -2743,6 +2804,7 @@ class TunnelGame {
       passed: !surrender && foundCount === totalCount,
       durationSec
     });
+    this.finishPersistedSession(durationSec, surrender ? 'abandoned' : 'finished');
 
     const container = document.getElementById('game-play-area');
     container.innerHTML = `
@@ -2785,8 +2847,18 @@ class TunnelGame {
 }
 
 // Global initialization when page loads
-window.addEventListener('DOMContentLoaded', () => {
+window.addEventListener('DOMContentLoaded', async () => {
+  try {
+    await TunnelQuizApi.bootstrapCatalog();
+  } catch (error) {
+    console.warn('Katalog-API nicht erreichbar, nutze gebündelte Daten', error);
+  }
   const game = new TunnelGame();
+  try {
+    await game.loadState();
+  } catch (error) {
+    console.warn('Spielstand-API nicht erreichbar', error);
+  }
   game.init();
   window.tunnelGame = game;
 });

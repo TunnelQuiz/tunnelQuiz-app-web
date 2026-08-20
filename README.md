@@ -10,7 +10,7 @@ Gamifiziertes Lernen der Hamburger **U- und S-Bahn** — Stationen und Linien au
 - Zwei Lernsegmente: **Stationen** und **Linien**
 - Fünf Spielmodi: Entdecker, Detektiv, Quiz, Namen eingeben, Sporcle-Challenge
 - Linien-Fortschritt mit XP-Rängen und Trophäen
-- PWA-fähig, rein clientseitig (localStorage `tq_*`)
+- PWA-fähig; Spielstand über `/api` in Postgres (anonyme Spieler-ID im Browser)
 
 ## Lokale Entwicklung
 
@@ -29,7 +29,7 @@ Attribution: Hamburger Verkehrsverbund GmbH — Open Data.
 
 ## Datenschutz
 
-Keine Server, keine Accounts. Spielstand wird ausschließlich lokal im Browser gespeichert.
+Kein Account. Spielstand liegt in Postgres der Domain-API. Der Browser speichert nur die anonyme Spieler-ID.
 
 ## Lizenz
 
